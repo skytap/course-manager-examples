@@ -86,9 +86,10 @@ module RegionMigration
   # Thin wrapper over Net::HTTP: Basic Auth, JSON request/response bodies, and following the `Link:
   # rel="next"` pagination header. Opens a fresh connection per request rather than keeping one alive
   # -- simpler, and the request volume here (one paginated course scan, plus two calls per affected
-  # course) does not warrant the complexity of connection reuse.
+  # course) does not warrant the complexity of connection reuse. Also retries 423/429 responses with
+  # backoff (see RETRYABLE_STATUSES); network errors and everything else are surfaced to the caller.
   class ApiClient
-    Response = Struct.new(:status, :body, :headers, :method, :uri) do
+    Response = Struct.new(:status, :body, :headers, :method, :uri, :attempts) do
       # Written as a regular method, not an endless one: `def json = x if y` parses the trailing
       # `if` as guarding the whole definition (evaluated once, at class-body time, against whatever
       # `y` resolves to there) rather than the returned expression, which is not what it looks like.
@@ -99,10 +100,25 @@ module RegionMigration
       end
     end
 
-    def initialize(base_url:, token:, secret:)
+    # Only statuses the API uses to say "try again shortly" are retried: 429 (rate limited) and 423
+    # (resource busy, e.g. a concurrent change to the course's templates). Either may carry a numeric
+    # Retry-After. 5xx is deliberately not retried: it signals an unexpected server fault, which should
+    # surface as a failure with its request id; reruns are safe.
+    RETRYABLE_STATUSES = [423, 429].freeze
+    MAX_ATTEMPTS = 5
+    BASE_BACKOFF = 1.0
+    MAX_BACKOFF = 60.0
+    MIN_BACKOFF = 1.0
+
+    # @param sleeper [#call] Called with the number of seconds to wait between retries.
+    # @param transport [#start] Anything with Net::HTTP's `start(host, port, use_ssl:)` interface.
+    # Both are injectable so tests need neither real waits nor real sockets.
+    def initialize(base_url:, token:, secret:, sleeper: ->(seconds) { sleep(seconds) }, transport: Net::HTTP)
       @base_uri = URI.parse(base_url)
       @token = token
       @secret = secret
+      @sleeper = sleeper
+      @transport = transport
     end
 
     # @param path_or_url [String] An absolute URL (as given in a Link header) or a path relative to
@@ -115,7 +131,33 @@ module RegionMigration
 
     private
 
+    # Retries 423/429 with exponential backoff, honoring a numeric Retry-After header. Both statuses mean
+    # "not now" rather than "failed": 429 is rejected before the request is processed, and 423 reports a
+    # busy resource. Even if a retried request had taken effect, the callers treat the repeat outcomes
+    # (422 "already on this course" for POST, 404 for DELETE) as success. After the last attempt the final
+    # response is returned for the caller to handle.
     def request(http_class, path_or_url, json_body = nil)
+      attempt = 1
+      loop do
+        response = perform(http_class, path_or_url, json_body)
+        response.attempts = attempt
+        return response unless RETRYABLE_STATUSES.include?(response.status) && attempt < MAX_ATTEMPTS
+
+        delay = retry_delay(response, attempt)
+        warn "#{response.method} #{response.uri.request_uri} returned HTTP #{response.status}; " \
+             "retrying in #{delay}s (attempt #{attempt} of #{MAX_ATTEMPTS})"
+        @sleeper.call(delay)
+        attempt += 1
+      end
+    end
+
+    def retry_delay(response, attempt)
+      retry_after = response.headers['retry-after'].to_s
+      delay = retry_after.match?(/\A\d+\z/) ? retry_after.to_i : BASE_BACKOFF * (2**(attempt - 1))
+      delay.clamp(MIN_BACKOFF, MAX_BACKOFF)
+    end
+
+    def perform(http_class, path_or_url, json_body)
       uri = absolute_uri(path_or_url)
       req = http_class.new(uri)
       req.basic_auth(@token, @secret)
@@ -125,7 +167,7 @@ module RegionMigration
       end
 
       http_response = begin
-        Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == 'https') do |http|
+        @transport.start(uri.host, uri.port, use_ssl: uri.scheme == 'https') do |http|
           http.request(req)
         end
       rescue SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError => e
@@ -297,8 +339,10 @@ module RegionMigration
 
     def already_present?(response)
       body = response.json
-      Array(body.is_a?(Hash) && body['errors']).any? do |error|
-        error['attribute'] == ALREADY_PRESENT_ATTRIBUTE && error['message'].to_s.include?(ALREADY_PRESENT_MESSAGE)
+      errors = body.is_a?(Hash) ? Array(body['errors']) : []
+      errors.any? do |error|
+        error.is_a?(Hash) && error['attribute'] == ALREADY_PRESENT_ATTRIBUTE &&
+          error['message'].to_s.include?(ALREADY_PRESENT_MESSAGE)
       end
     end
 
@@ -336,7 +380,8 @@ module RegionMigration
       details << 'empty response body' if details.empty?
       details << "request_id=#{response.headers['x-request-id']}" if response.headers['x-request-id']
 
-      "HTTP #{response.status}: #{details.join('; ')}"
+      attempts = response.attempts.to_i > 1 ? " (after #{response.attempts} attempts)" : ''
+      "HTTP #{response.status}: #{details.join('; ')}#{attempts}"
     end
   end
 
@@ -407,12 +452,13 @@ module RegionMigration
     [base_url, token, secret]
   end
 
-  def self.run(argv)
+  # @param client [ApiClient, nil] Overrides the client built from the environment (for tests).
+  def self.run(argv, client: nil)
     options = parse_options(argv)
     mappings = InputReader.read(options.input_csv)
     base_url, token, secret = config_from_env
 
-    client = ApiClient.new(base_url: base_url, token: token, secret: secret)
+    client ||= ApiClient.new(base_url: base_url, token: token, secret: secret)
     poller = VerificationPoller.new(client: client, poll_interval: options.poll_interval,
                                     poll_timeout: options.poll_timeout)
     migrator = TemplateMigrator.new(client: client, poller: poller, dry_run: options.dry_run)
