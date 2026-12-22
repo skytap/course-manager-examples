@@ -102,6 +102,13 @@ Done: 2 course(s) processed, 1 failure(s).
   verification that resolves, or a `422` saying it is already on the course). A course where the add
   fails or times out is recorded as a failure and left untouched.
 - Each course is handled independently; one failure does not stop the run.
+- Throttled (`429`) and busy (`423`) responses are retried automatically, up to 5 attempts with
+  exponential backoff (1s, 2s, 4s, 8s, capped at 60s), or the server's numeric `Retry-After` (at least
+  1s). Each retry is logged to stderr, and a failure that used up its attempts says so
+  (`after 5 attempts`).
+- Anything else, including 5xx errors and network failures, is not retried: the course is recorded as a
+  failure with its request id, and you can rerun. A network error during the initial course scan aborts
+  the run, since there is nothing to migrate without it.
 - Reruns over the same CSV are safe. "Destination already present" and "source already removed" are
   both treated as success, so you can simply rerun after fixing failures; completed courses are
   no-ops.
@@ -114,6 +121,15 @@ Done: 2 course(s) processed, 1 failure(s).
 | `Set COURSE_MANAGER_TOKEN and ..._SECRET ...`   | Credentials are missing from the environment                  |
 | `--csv is required`                             | Pass `--csv PATH`                                             |
 | `... is missing column(s)` / `... is blank`     | Fix the CSV header or the named row                           |
+| `... (after 5 attempts)`                        | The API kept answering busy (`423`) or throttled (`429`); wait a while and rerun |
 | `destination verification timed out`            | Raise `--poll-timeout` and rerun                              |
 | `POST failed` / `verification failed` on some courses | Check the destination is in the events or labs templates project matching the course type |
 | `No live course has source template ...`        | No course currently uses that source; nothing to do           |
+
+## Tests
+
+```sh
+ruby template_region_migrator_test.rb
+```
+
+Uses Minitest only (bundled with Ruby); no network access or gems required.
